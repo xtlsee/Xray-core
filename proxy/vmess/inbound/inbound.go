@@ -224,6 +224,8 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 		})
 	}
 
+	defer log.RecordFromContext(ctx)
+
 	errors.LogInfo(ctx, "received request for ", request.Destination())
 
 	if err := connection.SetReadDeadline(time.Time{}); err != nil {
@@ -259,7 +261,6 @@ func (h *Handler) Process(ctx context.Context, network net.Network, connection s
 	if err := dispatcher.DispatchLink(ctx, request.Destination(), link); err != nil {
 		return errors.New("failed to dispatch request").Base(err)
 	}
-	defer log.RecordFromContext(ctx)
 	return nil
 }
 
