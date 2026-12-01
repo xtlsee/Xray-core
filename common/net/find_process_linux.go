@@ -4,10 +4,11 @@ package net
 
 import (
 	"bufio"
-	"encoding/hex"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,7 +32,7 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 	switch network {
 	case "tcp":
 		if net.ParseIP(srcIP).To4() != nil {
-			procFiles = []string{"/proc/net/tcp"}
+			procFiles = []string{"/proc/net/tcp", "/proc/net/tcp6"}
 		} else {
 			procFiles = []string{"/proc/net/tcp6"}
 		}
@@ -45,9 +46,10 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 		panic("Unsupported network type for process lookup.")
 	}
 
-	targetHexAddr, err := formatLittleEndianString(net.ParseIP(srcIP), Port(srcPort))
-	if err != nil {
-		return 0, "", "", errors.New("failed to format address: ", err)
+	targetHexAddrs := []string{formatProcNetAddress(net.ParseIP(srcIP).To16(), Port(srcPort))}
+	if ipv4 := net.ParseIP(srcIP).To4(); ipv4 != nil {
+		// the one above is then the IPv4-mapped IPv6 address that an IPv6 socket has it as, in the IPv6 file
+		targetHexAddrs = append(targetHexAddrs, formatProcNetAddress(ipv4, Port(srcPort)))
 	}
 
 	portFallback := ""
@@ -55,7 +57,7 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 		portFallback = fmt.Sprintf(":%04X", srcPort)
 	}
 
-	inode, err := findInodeInFiles(procFiles, targetHexAddr, portFallback)
+	inode, err := findInodeInFiles(procFiles, targetHexAddrs, portFallback)
 	if err != nil {
 		return 0, "", "", errors.New("could not search in ", strings.Join(procFiles, " and ")).Base(err)
 	}
@@ -87,27 +89,20 @@ func FindProcess(network, srcIP string, srcPort uint16, destIP string, destPort 
 	return pid, procName, absPath, nil
 }
 
-func formatLittleEndianString(addr net.IP, port Port) (string, error) {
-	ip := addr
-	var ipBytes []byte
-	if ip.To4() != nil {
-		ipBytes = ip.To4()
-	} else {
-		ipBytes = ip.To16()
-	}
-	if ipBytes == nil {
-		return "", errors.New("invalid IP format for ", addr, ": ", ip)
-	}
+// formatProcNetAddress formats the 4 or 16 bytes of addr as they are: an IPv4-mapped IPv6 address stays one
+func formatProcNetAddress(addr net.IP, port Port) string {
+	ipBytes := []byte(addr)
 
-	for i, j := 0, len(ipBytes)-1; i < j; i, j = i+1, j-1 {
-		ipBytes[i], ipBytes[j] = ipBytes[j], ipBytes[i]
+	var formatted strings.Builder
+	formatted.Grow(len(ipBytes)*2 + 5)
+	for i := 0; i < len(ipBytes); i += 4 {
+		fmt.Fprintf(&formatted, "%08X", binary.NativeEndian.Uint32(ipBytes[i:i+4]))
 	}
-	portHex := fmt.Sprintf("%04X", uint16(port))
-	ipHex := strings.ToUpper(hex.EncodeToString(ipBytes))
-	return fmt.Sprintf("%s:%s", ipHex, portHex), nil
+	fmt.Fprintf(&formatted, ":%04X", uint16(port))
+	return formatted.String()
 }
 
-func findInodeInFiles(filePaths []string, targetHexAddr, portFallback string) (string, error) {
+func findInodeInFiles(filePaths []string, targetHexAddrs []string, portFallback string) (string, error) {
 	onlyMatchedPort := ""
 
 	for i, filePath := range filePaths {
@@ -128,7 +123,7 @@ func findInodeInFiles(filePaths []string, targetHexAddr, portFallback string) (s
 			}
 
 			localAddress := fields[1]
-			if localAddress == targetHexAddr {
+			if slices.Contains(targetHexAddrs, localAddress) {
 				return fields[9], nil
 			}
 			if portFallback != "" && strings.HasSuffix(localAddress, portFallback) {
